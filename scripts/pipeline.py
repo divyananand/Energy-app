@@ -104,6 +104,9 @@ def transform_renewables(df):
         # Naive = NEM time (checked in extract_renewables). Brisbane = UTC+10, no daylight saving.
         df["interval"] = df["interval"].dt.tz_localize("Australia/Brisbane")
     df["interval"] = df["interval"].dt.tz_convert("UTC")
+    # Open Electricity stamps the START of each 5-min interval; AEMO (prices) stamps the END.
+    # Standardise on AEMO's end-of-interval convention so joins on timestamp line up.
+    df["interval"] = df["interval"] + pd.Timedelta(minutes=5)   # start -> end of interval
 
     df = df.rename(columns={
         "interval": "interval_time",
