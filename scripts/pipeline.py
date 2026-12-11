@@ -4,6 +4,12 @@ import pandas as pd
 from sqlalchemy import create_engine, MetaData, Table
 from sqlalchemy.dialects.postgresql import insert
 import time
+import os
+from pathlib import Path
+from datetime import datetime, timedelta
+from dotenv import load_dotenv
+from openelectricity import OEClient
+from openelectricity.types import MarketMetric
 
 
 def extract(region, month):
@@ -31,18 +37,21 @@ def transform(df):
     return df
 
 
-def load(df,engine):
+def load(df, engine, table_name):
     metadata = MetaData()
-    prices = Table("prices",metadata,autoload_with=engine)
+    table = Table(table_name, metadata, autoload_with=engine)
 
+    # Missing values must go in as SQL NULL, not float NaN (NaN breaks AVG in Postgres)
+    df = df.astype(object).where(df.notna(), None)
     records = df.to_dict("records")
-    stmt = insert(prices).values(records).on_conflict_do_nothing().returning(prices.c.region)
+    stmt = insert(table).values(records).on_conflict_do_nothing().returning(table.c.region)
 
     with engine.begin() as conn:
         result = conn.execute(stmt)
         inserted = len(result.fetchall())
 
     return inserted
+
 
 def get_months():
     current_month = pd.Timestamp.now().to_period("M")
@@ -58,34 +67,91 @@ def get_months():
     return months.strftime("%Y%m").tolist()
 
 
+def get_week_chunks(start, end, days=7):
+    chunks = []
+    current = start
+    while current < end:
+        chunk_end = min(current + timedelta(days=days), end)
+        chunks.append((current, chunk_end))
+        current = chunk_end
+    return chunks
+
+
+def extract_renewables(client, start, end):
+    response = client.get_market(
+        network_code="NEM",
+        metrics=[MarketMetric.RENEWABLE_PROPORTION],
+        interval="5m",
+        date_start=start,
+        date_end=end,
+        primary_grouping="network_region",
+    )
+
+    # The API sends times in NEM time (+10:00), but to_pandas() drops the timezone.
+    # Fail fast if the API ever reports a different offset.
+    offset = response.data[0].network_timezone_offset
+    if offset != "+10:00":
+        raise ValueError(f"Expected NEM time (+10:00), API reported {offset}")
+
+    return response.to_pandas(merge_metrics=True)
+
+
+def transform_renewables(df):
+    df = df[df["region"].isin(["VIC1", "SA1"])].copy()
+
+    df["interval"] = pd.to_datetime(df["interval"])
+    if df["interval"].dt.tz is None:
+        # Naive = NEM time (checked in extract_renewables). Brisbane = UTC+10, no daylight saving.
+        df["interval"] = df["interval"].dt.tz_localize("Australia/Brisbane")
+    df["interval"] = df["interval"].dt.tz_convert("UTC")
+
+    df = df.rename(columns={
+        "interval": "interval_time",
+        "renewable_proportion": "renewable_pct",
+    })
+    return df[["region", "interval_time", "renewable_pct"]]
+
+
+def run_renewables(engine, test=False):
+    load_dotenv(Path(__file__).resolve().parent.parent / ".env", override=True)
+    key = os.getenv("OPENELECTRICITY_API_KEY")
+
+    chunks = get_week_chunks(datetime(2025, 12, 1), datetime(2026, 12, 1))
+    if test:
+        chunks = chunks[:2]
+
+    with OEClient(api_key=key) as client:
+        for start, end in chunks:
+            try:
+                raw = extract_renewables(client, start, end)
+                clean = transform_renewables(raw)
+                inserted = load(clean, engine, "renewables")
+                print(f"renewables | {start.date()} -> {end.date()} | {inserted} rows inserted")
+            except Exception as e:
+                print(f"renewables | {start.date()} -> {end.date()} | FAILED: {e}")
+            time.sleep(1)
+
+
+def run_prices(engine):
+    regions = ["VIC1", "SA1"]
+    months = get_months()
+
+    for region in regions:
+        for month in months:
+            print(f"Processing {region} - {month}...")
+            raw = extract(region, month)
+            clean = transform(raw)
+            inserted = load(clean, engine, "prices")
+            print(f"prices | {region} | {month} | {inserted} rows inserted")
+            time.sleep(1)
+
+
 def main():
     # Create the database engine once
     engine = create_engine("postgresql+psycopg://postgres:devpass@localhost:5432/energy")
 
-    # Define regions and get the last 12 months
-    regions = ["VIC1", "SA1"]
-    months = get_months()
-
-    # Loop through each region and month
-    for region in regions:
-        for month in months:
-
-            print(f"Processing {region} - {month}...")
-
-            # Extract
-            raw = extract(region, month)
-
-            # Transform
-            clean = transform(raw)
-
-            # Load
-            inserted = load(clean, engine)
-
-            # Print progress
-            print(f"{region} | {month} | {inserted} rows inserted")
-
-            # Wait before the next download
-            time.sleep(1)
+    run_prices(engine)
+    run_renewables(engine)
 
     print("Pipeline completed successfully!")
 
